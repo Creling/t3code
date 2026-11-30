@@ -99,7 +99,7 @@ jobs:
 
   windows:
     needs: [resolve, wsl]
-    runs-on: windows-2025
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Fetch upstream release source
@@ -121,25 +121,56 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+        with:
+          tool: cargo-xwin@0.23.1
+      - name: Install cross-packaging dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y wine64 wine32
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: wsl-runtime
           path: wsl-runtime
-      - name: Build unsigned Windows x64 installer
+      # Match upstream release-desktop.yml: cross-build on Linux, then run the
+      # original native-load verification on Windows before publishing.
+      - name: Cross-build unsigned Windows x64 installer
         shell: bash
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: 'true'
         run: |
           set -euo pipefail
           node scripts/update-release-package-versions.ts "$VERSION"
-          vp run dist:desktop:artifact --platform win --target nsis --arch x64 --build-version "$VERSION" --wsl-runtime "wsl-runtime/t3-$VERSION-linux-x64.tar.gz" --verbose
+          vp run build:desktop:bundle
+          cargo xwin build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+          vp run dist:desktop:artifact --platform win --target nsis --arch x64 --build-version "$VERSION" --skip-build --keep-stage --wsl-runtime "$PWD/wsl-runtime/t3-$VERSION-linux-x64.tar.gz" --verbose
       - name: Verify installer and update metadata
-        shell: pwsh
+        shell: bash
         run: |
-          $installer = @(Get-ChildItem release -File -Filter '*.exe')
-          if ($installer.Count -ne 1) { throw "Expected exactly one installer" }
-          if (!(Test-Path release/nightly.yml)) { throw "Missing nightly updater manifest" }
-          if (!(Get-ChildItem release -File -Filter '*.exe.blockmap')) { throw "Missing installer blockmap" }
+          set -euo pipefail
+          shopt -s nullglob
+          installers=(release/*.exe)
+          blockmaps=(release/*.exe.blockmap)
+          [[ "${#installers[@]}" == 1 && "${#blockmaps[@]}" == 1 ]]
+          test -s release/nightly.yml
+      - name: Stage native verification inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p verify
+          unpacked=$(ls -d "${TMPDIR:-/tmp}"/t3code-desktop-win-stage-*/app/dist/win-unpacked)
+          tar -C "$(dirname "$unpacked")" -cf verify/unpacked.tar "$(basename "$unpacked")"
+          banner="import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);"
+          scripts/node_modules/.bin/esbuild scripts/verify-windows-desktop-artifact.ts --bundle --platform=node --format=esm --target=node24 --define:import.meta.main=false --banner:js="$banner" --outfile=verify/verify-windows-desktop-artifact.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-verification
+          path: verify/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-nightly
@@ -150,8 +181,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  publish:
+  verify_windows:
     needs: [resolve, windows]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-verification
+          path: verify
+      - name: Verify packaged Windows runtime
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          tar -C verify -xf verify/unpacked.tar
+          node verify/verify-windows-desktop-artifact.mjs --app-dir "$(cygpath -w "$PWD/verify/win-unpacked")" --arch x64 --build-version "$VERSION" --verbose
+
+  publish:
+    needs: [resolve, verify_windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

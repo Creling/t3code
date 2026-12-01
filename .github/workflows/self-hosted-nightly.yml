@@ -2,6 +2,10 @@ name: Self-hosted T3 Code nightly
 
 on:
   workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Optional published upstream nightly tag to build or backfill
+        type: string
   schedule:
     - cron: '17,47 * * * *'
   push:
@@ -30,6 +34,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      release_exists: ${{ steps.release.outputs.release_exists }}
       needed: ${{ steps.release.outputs.needed }}
     steps:
       - id: release
@@ -37,23 +42,55 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
         run: |
           set -euo pipefail
-          tag="$(gh api repos/pingdotgg/t3code/releases --paginate --jq '.[] | select(.draft == false and .prerelease == true) | .tag_name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$' | head -n 1 || true)"
+          tag="$REQUESTED_TAG"
+          if [[ -z "$tag" ]]; then
+            tag="$(gh api repos/pingdotgg/t3code/releases --paginate | jq -sr 'first(.[][] | select(.draft == false and .prerelease == true) | .tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+-nightly[.][0-9]{8}[.][0-9]+$")))')"
+          fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            gh api "repos/pingdotgg/t3code/releases/tags/$tag" | jq -e '(.draft | not) and .prerelease' >/dev/null
+          fi
+          version="${tag#v}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "needed=false" >> "$GITHUB_OUTPUT"
-          else
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$RUNNER_TEMP/release.err")"; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if jq -e --arg v "$version" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
+              | [("t3-" + $v + "-linux-x64.tar.gz"), ("t3-" + $v + "-linux-arm64.tar.gz")]
+              | all(. as $name | $names | index($name) != null)
+            ' <<< "$release" >/dev/null; then
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "needed=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif grep -Fq '(HTTP 404)' "$RUNNER_TEMP/release.err"; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
             echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/release.err" >&2
+            exit 1
           fi
 
-  wsl:
+  linux_cli:
+    name: Linux CLI (${{ matrix.arch }})
     needs: resolve
     if: needs.resolve.outputs.needed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - name: Fetch upstream release source
         shell: bash
@@ -75,30 +112,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-gnu
-      - name: Build and verify matching WSL runtime
+          targets: ${{ matrix.rust_target }}
+      - name: Build and verify native headless CLI
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          CLI_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
+          test "$(node -p 'process.arch')" = "$CLI_ARCH"
           node scripts/update-release-package-versions.ts "$VERSION"
           vp run build:desktop:bundle
           node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
-          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
-          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-x64"
-          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor "$RUNNER_TEMP/cli-resource-monitor/linux-x64/"
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-$CLI_ARCH"
+          cp "native/resource-monitor/target/$RUST_TARGET/release/t3-resource-monitor" "$RUNNER_TEMP/cli-resource-monitor/linux-$CLI_ARCH/"
           node apps/server/scripts/cli.ts build-exe --verbose
-          node scripts/build-cli-archive.ts --platform linux --arch x64 --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
-          node scripts/smoke-cli-archive.ts --archive release-cli/t3-"$VERSION"-linux-x64.tar.gz --expect-version "$VERSION"
+          node scripts/build-cli-archive.ts --platform linux --arch "$CLI_ARCH" --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$VERSION-linux-$CLI_ARCH.tar.gz" --expect-version "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wsl-runtime
+          name: cli-linux-${{ matrix.arch }}
           path: release-cli/*.tar.gz
           if-no-files-found: error
           compression-level: 0
 
   windows:
-    needs: [resolve, wsl]
+    needs: [resolve, linux_cli]
+    if: needs.resolve.outputs.release_exists == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -131,7 +172,7 @@ jobs:
           sudo apt-get install -y wine64 wine32
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: wsl-runtime
+          name: cli-linux-x64
           path: wsl-runtime
       # Match upstream release-desktop.yml: cross-build on Linux, then run the
       # original native-load verification on Windows before publishing.
@@ -200,21 +241,54 @@ jobs:
           node verify/verify-windows-desktop-artifact.mjs --app-dir "$(cygpath -w "$PWD/verify/win-unpacked")" --arch x64 --build-version "$VERSION" --verbose
 
   publish:
-    needs: [resolve, verify_windows]
+    needs: [resolve, linux_cli, verify_windows]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.linux_cli.result == 'success' && (needs.resolve.outputs.release_exists == 'true' || needs.verify_windows.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          pattern: cli-linux-*
+          merge-multiple: true
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.resolve.outputs.release_exists == 'false'
+        with:
           name: windows-nightly
           path: assets
-      - name: Publish unsigned self-hosted nightly
+      - name: Publish verified release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_EXISTS: ${{ needs.resolve.outputs.release_exists }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
-          gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, unsigned)" --notes "Built from upstream pingdotgg/t3code $TAG. Connect: https://relay.t3connect.top. Updates: Creling/t3code. Unofficial unsigned build."
+          [[ "$VERSION" == "${TAG#v}" ]]
+          linux_assets=("t3-$VERSION-linux-x64.tar.gz" "t3-$VERSION-linux-arm64.tar.gz")
+          for asset in "${linux_assets[@]}"; do
+            test -s "assets/$asset"
+          done
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
+            # Backfill Linux without overwriting existing assets or updater metadata.
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+            missing=()
+            for asset in "${linux_assets[@]}"; do
+              if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$existing" >/dev/null; then
+                missing+=("assets/$asset")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)" --notes "Built from upstream pingdotgg/t3code $TAG. Connect: https://relay.t3connect.top. Updates: Creling/t3code. Unofficial build; Windows installer is unsigned."
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg v "$VERSION" '
+            [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
+            | [("t3-" + $v + "-linux-x64.tar.gz"), ("t3-" + $v + "-linux-arm64.tar.gz")]
+            | all(. as $name | $names | index($name) != null)
+          '

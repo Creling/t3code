@@ -285,7 +285,26 @@ jobs:
               gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
             fi
           else
-            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)" --notes "Built from upstream pingdotgg/t3code $TAG. Connect: https://relay.t3connect.top. Updates: Creling/t3code. Unofficial build; Windows installer is unsigned."
+            # Copy the published notes for the exact tag we built, not the current latest.
+            upstream_notes="$RUNNER_TEMP/upstream-release-notes.md"
+            gh api "repos/pingdotgg/t3code/releases/tags/$TAG" |
+              jq -er --arg tag "$TAG" '
+                select(.tag_name == $tag and .draft == false and .prerelease == true)
+                | .body
+                | strings
+                | select(test("\\S"))
+              ' > "$upstream_notes" || {
+                echo "::error::Failed to fetch nonempty upstream release notes for $TAG"
+                exit 1
+              }
+            notes="$RUNNER_TEMP/fork-release-notes.md"
+            {
+              printf 'Unofficial self-hosted build from [upstream %s](https://github.com/pingdotgg/t3code/releases/tag/%s). The Windows installer is unsigned.\n\n' "$TAG" "$TAG"
+              printf 'Connect: %s · Desktop updates: [Creling/t3code](https://github.com/Creling/t3code/releases).\n\n' "$T3CODE_RELAY_URL"
+              printf '## Upstream changelog\n\n'
+              cat "$upstream_notes"
+            } > "$notes"
+            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)" --notes-file "$notes"
           fi
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg v "$VERSION" '
             [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names

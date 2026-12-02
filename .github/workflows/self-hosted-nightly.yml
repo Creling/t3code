@@ -299,10 +299,11 @@ jobs:
               }
             notes="$RUNNER_TEMP/fork-release-notes.md"
             {
-              printf 'Unofficial self-hosted build from [upstream %s](https://github.com/pingdotgg/t3code/releases/tag/%s). The Windows installer is unsigned.\n\n' "$TAG" "$TAG"
-              printf 'Connect: %s · Desktop updates: [Creling/t3code](https://github.com/Creling/t3code/releases).\n\n' "$T3CODE_RELAY_URL"
               printf '## Upstream changelog\n\n'
               cat "$upstream_notes"
+              printf '\n\n## Self-hosted build\n\n'
+              printf 'Unofficial self-hosted build from [upstream %s](https://github.com/pingdotgg/t3code/releases/tag/%s). The Windows installer is unsigned.\n\n' "$TAG" "$TAG"
+              printf 'Connect: %s · Desktop updates: [Creling/t3code](https://github.com/Creling/t3code/releases).\n\n' "$T3CODE_RELAY_URL"
             } > "$notes"
             gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)" --notes-file "$notes"
           fi

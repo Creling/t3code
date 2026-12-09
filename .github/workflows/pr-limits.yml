@@ -10,8 +10,6 @@ name: PR Limits
 on:
   pull_request_target:
     types: [opened, reopened]
-  schedule:
-    - cron: "23 5 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

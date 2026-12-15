@@ -36,6 +36,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       release_exists: ${{ steps.release.outputs.release_exists }}
       needed: ${{ steps.release.outputs.needed }}
+      appimage_needed: ${{ steps.release.outputs.appimage_needed }}
     steps:
       - id: release
         name: Resolve latest published upstream nightly
@@ -50,14 +51,29 @@ jobs:
             tag="$(gh api repos/pingdotgg/t3code/releases --paginate | jq -sr 'first(.[][] | select(.draft == false and .prerelease == true) | .tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+-nightly[.][0-9]{8}[.][0-9]+$")))')"
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
-          if [[ -n "$REQUESTED_TAG" ]]; then
-            gh api "repos/pingdotgg/t3code/releases/tags/$tag" | jq -e '(.draft | not) and .prerelease' >/dev/null
+          upstream="$(gh api "repos/pingdotgg/t3code/releases/tags/$tag")"
+          jq -e --arg tag "$tag" '.tag_name == $tag and (.draft | not) and .prerelease' <<< "$upstream" >/dev/null
+          # Leave historical CLI-only backfills intact unless the exact upstream
+          # release shipped both AppImages and their updater feeds.
+          appimage_assets='["T3-Code-Nightly-x86_64.AppImage","T3-Code-Nightly-arm64.AppImage","nightly-linux.yml","nightly-linux-arm64.yml"]'
+          has_appimages() {
+            jq -e --argjson required "$appimage_assets" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
+              | $required | all(. as $name | $names | index($name) != null)
+            ' >/dev/null
+          }
+          appimage_needed=false
+          if has_appimages <<< "$upstream"; then
+            appimage_needed=true
           fi
           version="${tag#v}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$RUNNER_TEMP/release.err")"; then
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if [[ "$appimage_needed" == "true" ]] && has_appimages <<< "$release"; then
+              appimage_needed=false
+            fi
             if jq -e --arg v "$version" '
               [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
               | [("t3-" + $v + "-linux-x64.tar.gz"), ("t3-" + $v + "-linux-arm64.tar.gz")]
@@ -74,6 +90,7 @@ jobs:
             cat "$RUNNER_TEMP/release.err" >&2
             exit 1
           fi
+          echo "appimage_needed=$appimage_needed" >> "$GITHUB_OUTPUT"
 
   linux_cli:
     name: Linux CLI (${{ matrix.arch }})
@@ -134,6 +151,89 @@ jobs:
         with:
           name: cli-linux-${{ matrix.arch }}
           path: release-cli/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  linux_appimage:
+    name: Linux AppImage (${{ matrix.arch }})
+    needs: resolve
+    if: needs.resolve.outputs.appimage_needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            artifact_arch: x86_64
+            feed: nightly-linux.yml
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            artifact_arch: arm64
+            feed: nightly-linux-arm64.yml
+            rust_target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Fetch upstream release source
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/scripts... --filter=@t3tools/web... --filter=@t3tools/desktop...
+      - name: Install upstream Linux desktop build and smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick xvfb xauth
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+      - name: Build using the upstream desktop packager
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          DESKTOP_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.arch')" = "$DESKTOP_ARCH"
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run build:desktop:bundle
+          vp run dist:desktop:artifact --platform linux --target AppImage --arch "$DESKTOP_ARCH" --build-version "$VERSION" --skip-build --verbose
+      - name: Verify update feed and smoke-test packaged desktop
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          IMAGE: T3-Code-Nightly-${{ matrix.artifact_arch }}.AppImage
+          FEED: ${{ matrix.feed }}
+        run: |
+          set -euo pipefail
+          image="$PWD/release/$IMAGE"
+          feed="$PWD/release/$FEED"
+          test -s "$image"
+          test -s "$feed"
+          grep -Fx "version: $VERSION" "$feed"
+          grep -Fx "path: $IMAGE" "$feed"
+          chmod +x "$image"
+          (cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null)
+          update="$RUNNER_TEMP/squashfs-root/resources/app-update.yml"
+          grep -Fx "owner: ${T3CODE_DESKTOP_UPDATE_REPOSITORY%/*}" "$update"
+          grep -Fx "repo: ${T3CODE_DESKTOP_UPDATE_REPOSITORY#*/}" "$update"
+          grep -Fx "channel: nightly" "$update"
+          xvfb-run -a node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" --executable "$RUNNER_TEMP/squashfs-root/t3code"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: appimage-linux-${{ matrix.arch }}
+          path: |
+            release/T3-Code-Nightly-${{ matrix.artifact_arch }}.AppImage
+            release/${{ matrix.feed }}
           if-no-files-found: error
           compression-level: 0
 
@@ -241,13 +341,19 @@ jobs:
           node verify/verify-windows-desktop-artifact.mjs --app-dir "$(cygpath -w "$PWD/verify/win-unpacked")" --arch x64 --build-version "$VERSION" --verbose
 
   publish:
-    needs: [resolve, linux_cli, verify_windows]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.linux_cli.result == 'success' && (needs.resolve.outputs.release_exists == 'true' || needs.verify_windows.result == 'success') }}
+    needs: [resolve, linux_cli, linux_appimage, verify_windows]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success'
+          && (needs.resolve.outputs.needed == 'true' || needs.resolve.outputs.appimage_needed == 'true')
+          && (needs.resolve.outputs.needed != 'true' || needs.linux_cli.result == 'success')
+          && (needs.resolve.outputs.appimage_needed != 'true' || needs.linux_appimage.result == 'success')
+          && (needs.resolve.outputs.release_exists == 'true' || needs.verify_windows.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.resolve.outputs.needed == 'true'
         with:
           pattern: cli-linux-*
           merge-multiple: true
@@ -257,6 +363,12 @@ jobs:
         with:
           name: windows-nightly
           path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.resolve.outputs.appimage_needed == 'true'
+        with:
+          pattern: appimage-linux-*
+          merge-multiple: true
+          path: assets
       - name: Publish verified release assets
         shell: bash
         env:
@@ -264,19 +376,29 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_EXISTS: ${{ needs.resolve.outputs.release_exists }}
+          CLI_NEEDED: ${{ needs.resolve.outputs.needed }}
+          APPIMAGE_NEEDED: ${{ needs.resolve.outputs.appimage_needed }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
           [[ "$VERSION" == "${TAG#v}" ]]
           linux_assets=("t3-$VERSION-linux-x64.tar.gz" "t3-$VERSION-linux-arm64.tar.gz")
-          for asset in "${linux_assets[@]}"; do
+          appimage_assets=("T3-Code-Nightly-x86_64.AppImage" "T3-Code-Nightly-arm64.AppImage" "nightly-linux.yml" "nightly-linux-arm64.yml")
+          upload_assets=()
+          if [[ "$CLI_NEEDED" == "true" ]]; then
+            upload_assets+=("${linux_assets[@]}")
+          fi
+          if [[ "$APPIMAGE_NEEDED" == "true" ]]; then
+            upload_assets+=("${appimage_assets[@]}")
+          fi
+          for asset in "${upload_assets[@]}"; do
             test -s "assets/$asset"
           done
           if [[ "$RELEASE_EXISTS" == "true" ]]; then
             # Backfill Linux without overwriting existing assets or updater metadata.
             existing="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
             missing=()
-            for asset in "${linux_assets[@]}"; do
+            for asset in "${upload_assets[@]}"; do
               if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$existing" >/dev/null; then
                 missing+=("assets/$asset")
               fi
@@ -305,10 +427,13 @@ jobs:
               printf 'Unofficial self-hosted build from [upstream %s](https://github.com/pingdotgg/t3code/releases/tag/%s). The Windows installer is unsigned.\n\n' "$TAG" "$TAG"
               printf 'Connect: %s · Desktop updates: [Creling/t3code](https://github.com/Creling/t3code/releases).\n\n' "$T3CODE_RELAY_URL"
             } > "$notes"
-            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)" --notes-file "$notes"
+            title="Self-hosted T3 Code $TAG (Windows x64, Linux CLI x64/ARM64)"
+            if [[ "$APPIMAGE_NEEDED" == "true" ]]; then
+              title="Self-hosted T3 Code $TAG (Windows x64, Linux AppImage and CLI x64/ARM64)"
+            fi
+            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$title" --notes-file "$notes"
           fi
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg v "$VERSION" '
-            [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
-            | [("t3-" + $v + "-linux-x64.tar.gz"), ("t3-" + $v + "-linux-arm64.tar.gz")]
-            | all(. as $name | $names | index($name) != null)
-          '
+          published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          for asset in "${linux_assets[@]}" "${upload_assets[@]}"; do
+            jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$published" >/dev/null
+          done

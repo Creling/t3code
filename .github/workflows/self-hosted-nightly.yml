@@ -37,6 +37,7 @@ jobs:
       release_exists: ${{ steps.release.outputs.release_exists }}
       needed: ${{ steps.release.outputs.needed }}
       appimage_needed: ${{ steps.release.outputs.appimage_needed }}
+      android_needed: ${{ steps.release.outputs.android_needed }}
     steps:
       - id: release
         name: Resolve latest published upstream nightly
@@ -44,6 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          ANDROID_SIGNING_READY: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_BASE64 != '' && secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD != '' }}
         run: |
           set -euo pipefail
           tag="$REQUESTED_TAG"
@@ -67,10 +69,21 @@ jobs:
             appimage_needed=true
           fi
           version="${tag#v}"
+          android_asset="t3code-nitro-android-$version.apk"
+          has_android() {
+            jq -e --arg name "$android_asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' >/dev/null
+          }
+          android_needed=false
+          if has_android <<< "$upstream"; then
+            android_needed=true
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$RUNNER_TEMP/release.err")"; then
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if [[ "$android_needed" == "true" ]] && has_android <<< "$release"; then
+              android_needed=false
+            fi
             if [[ "$appimage_needed" == "true" ]] && has_appimages <<< "$release"; then
               appimage_needed=false
             fi
@@ -91,6 +104,11 @@ jobs:
             exit 1
           fi
           echo "appimage_needed=$appimage_needed" >> "$GITHUB_OUTPUT"
+          if [[ "$android_needed" == "true" && "$ANDROID_SIGNING_READY" != "true" ]]; then
+            echo "::warning::Android APK pending stable release signing credentials; existing desktop and CLI release jobs are unaffected."
+            android_needed=false
+          fi
+          echo "android_needed=$android_needed" >> "$GITHUB_OUTPUT"
 
   linux_cli:
     name: Linux CLI (${{ matrix.arch }})
@@ -236,6 +254,193 @@ jobs:
             release/${{ matrix.feed }}
           if-no-files-found: error
           compression-level: 0
+
+  android_apk:
+    name: Android Nitro APK (arm64)
+    needs: resolve
+    if: needs.resolve.outputs.android_needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    outputs:
+      apk_ready: ${{ steps.ready.outputs.ready }}
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+      SELF_HOSTED_ANDROID_PACKAGE: top.t3connect.nitro
+      SELF_HOSTED_APP_HOST: app.t3connect.top
+    steps:
+      # Never publish using the upstream public debug key.
+      - name: Check self-hosted Android signing credentials
+        env:
+          KEYSTORE: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_BASE64 }}
+          KEY_PASSWORD: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Configure SELF_HOSTED_ANDROID_KEYSTORE_BASE64 and SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD before publishing an Android APK."
+            exit 1
+          fi
+      - name: Fetch upstream release source
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+      - name: Apply self-hosted public config and portable runner adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          def replace(path, old, new, count=1):
+              p = Path(path)
+              text = p.read_text()
+              if text.count(old) != count:
+                  raise SystemExit(f"Expected {count} occurrence(s) of {old!r} in {path}")
+              p.write_text(text.replace(old, new))
+
+          config = Path("apps/mobile-nitro/src/cloud/config.ts")
+          text = config.read_text()
+          for name, env in (
+              ("CLERK_PUBLISHABLE_KEY", "T3CODE_CLERK_PUBLISHABLE_KEY"),
+              ("CLERK_RELAY_JWT_TEMPLATE", "T3CODE_CLERK_JWT_TEMPLATE"),
+              ("RELAY_URL", "T3CODE_RELAY_URL"),
+          ):
+              value = os.environ[env]
+              if not value:
+                  raise SystemExit(f"Missing public config {env}")
+              text, n = re.subn(
+                  rf'(^export const {name}\s*=\s*)"[^"]*";',
+                  lambda m: m.group(1) + json.dumps(value) + ";",
+                  text, flags=re.M,
+              )
+              if n != 1:
+                  raise SystemExit(f"Upstream config changed: {name}")
+          config.write_text(text)
+
+          # Keep the native namespace; a separate application ID avoids
+          # conflicts with the official store or Nitro APK.
+          replace("apps/mobile-nitro/android/app/build.gradle.kts",
+                  'applicationId = "com.t3tools.nitrotrial"',
+                  'applicationId = ' + json.dumps(os.environ["SELF_HOSTED_ANDROID_PACKAGE"]))
+          replace("apps/mobile-nitro/android/app/src/main/res/values/strings.xml",
+                  '<string name="app_name">T3 Code</string>',
+                  '<string name="app_name">T3 Code Self-hosted</string>')
+          replace("apps/mobile-nitro/android/app/src/main/AndroidManifest.xml",
+                  'android:host="app.t3.codes"',
+                  'android:host="' + os.environ["SELF_HOSTED_APP_HOST"] + '"')
+          replace("apps/mobile-nitro/src/navigation/appLinks.ts",
+                  r'app\.t3\.codes', os.environ["SELF_HOSTED_APP_HOST"].replace(".", r"\."), count=2)
+
+          # No Play Store distribution for the self-hosted APK.
+          replace("apps/mobile-nitro/src/features/appStore/storeUpdate.ts",
+                  "const versionCode = await t3Platform().readPlayStoreUpdate();\n    return versionCode === undefined ? null : String(versionCode);",
+                  "return null;")
+          replace("apps/mobile-nitro/src/features/appStore/storeUpdate.ts",
+                  "openUrl(storePageUrl(storePlatform));",
+                  'openUrl(Platform.OS === "android" ? "https://github.com/Creling/t3code/releases" : storePageUrl(storePlatform));')
+
+          # Use the upstream composite action, but omit Blacksmith-only
+          # infrastructure operations on GitHub-hosted runners.
+          p = Path(".github/actions/build-nitro-android/action.yml")
+          text = p.read_text()
+          text, n = re.subn(
+              r"(?m)^    - name: Mount Android build cache\n(?:(?!    - name:)[^\n]*\n)*",
+              "", text,
+          )
+          if n != 1:
+              raise SystemExit("Upstream Android cache step changed; review runner adapter")
+          text, n = re.subn(r"(?m)^        sudo sed -i [^\n]*blacksmith-ubuntu-mirrors[^\n]*\n", "", text)
+          if n != 1 or "useblacksmith/stickydisk" in text:
+              raise SystemExit("Upstream Blacksmith adapter changed; review runner adapter")
+          p.write_text(text)
+          PY
+          git diff --check
+      - name: Install required Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle=apps/mobile-nitro/android/app/build.gradle.kts
+          sdk="$(sed -nE 's/^[[:space:]]*compileSdk = ([0-9]+).*/\1/p' "$gradle")"
+          ndk="$(sed -nE 's/^[[:space:]]*ndkVersion = "([^"]+)".*/\1/p' "$gradle")"
+          [[ "$sdk" =~ ^[0-9]+$ && "$ndk" =~ ^[0-9.]+$ ]]
+          sdkmanager "platforms;android-$sdk" "ndk;$ndk"
+      - name: Determine Android version code
+        id: version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          code="${VERSION##*.}"
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          (( code <= 2100000000 ))
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Build using the upstream Nitro Android action
+        id: build
+        uses: ./.github/actions/build-nitro-android
+        with:
+          version-code: ${{ steps.version.outputs.code }}
+          version-name: ${{ needs.resolve.outputs.version }}
+          abis: arm64-v8a
+          keystore-base64: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_BASE64 }}
+          keystore-password: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD }}
+          key-alias: t3-self-hosted
+          key-password: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD }}
+      - name: Verify signed APK and embedded public configuration
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          APK: ${{ steps.build.outputs.apk }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          KEYSTORE: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_BASE64 }}
+          KEY_PASSWORD: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -s "$APK"
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          certs="$("$build_tools/apksigner" verify --print-certs "$APK")"
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$certs")"
+          key="$(mktemp "$RUNNER_TEMP/t3-signing-XXXXXX.p12")"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$KEYSTORE" | base64 --decode > "$key")
+          expected="$(keytool -exportcert -keystore "$key" -storepass:env KEY_PASSWORD -alias t3-self-hosted | sha256sum | cut -d' ' -f1)"
+          [[ -n "$actual" && "$actual" == "$expected" ]]
+          badging="$("$build_tools/aapt" dump badging "$APK")"
+          grep -F "package: name='$SELF_HOSTED_ANDROID_PACKAGE' versionCode='$VERSION_CODE' versionName='$VERSION'" <<< "$badging"
+          grep -F "native-code: 'arm64-v8a'" <<< "$badging"
+          python3 - "$APK" <<'PY'
+          import os, sys, zipfile
+          wanted = {os.environ[k].encode() for k in ("T3CODE_RELAY_URL", "T3CODE_CLERK_PUBLISHABLE_KEY", "T3CODE_CLERK_JWT_TEMPLATE")}
+          found = set()
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              for m in apk.infolist():
+                  if m.is_dir(): continue
+                  if not (m.filename.startswith(("assets/", "lib/")) or m.filename.endswith(".dex")): continue
+                  data = apk.read(m)
+                  found.update(s for s in wanted if s in data)
+                  if found == wanted: break
+          if found != wanted:
+              raise SystemExit("APK does not contain every required public configuration value")
+          PY
+          mkdir -p "$RUNNER_TEMP/android"
+          cp "$APK" "$RUNNER_TEMP/android/t3code-nitro-android-$VERSION.apk"
+          echo "- Android signer SHA-256: $actual" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: self-hosted-android-apk
+          path: ${{ runner.temp }}/android/*.apk
+          if-no-files-found: error
+          compression-level: 0
+      - name: Mark APK ready to publish
+        id: ready
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"
 
   windows:
     needs: [resolve, linux_cli]
@@ -437,3 +642,39 @@ jobs:
           for asset in "${linux_assets[@]}" "${upload_assets[@]}"; do
             jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$published" >/dev/null
           done
+
+  publish_android:
+    name: Publish Android APK
+    needs: [resolve, android_apk, publish]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success'
+          && needs.resolve.outputs.android_needed == 'true'
+          && needs.android_apk.result == 'success'
+          && needs.android_apk.outputs.apk_ready == 'true'
+          && (needs.resolve.outputs.release_exists == 'true' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: self-hosted-android-apk
+          path: assets
+      - name: Add verified APK without replacing existing release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
+          [[ "$VERSION" == "${TAG#v}" ]]
+          asset="t3code-nitro-android-$VERSION.apk"
+          test -s "assets/$asset"
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$release" >/dev/null; then
+            gh release upload "$TAG" "assets/$asset" --repo "$GITHUB_REPOSITORY"
+          fi
+          published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$published" >/dev/null

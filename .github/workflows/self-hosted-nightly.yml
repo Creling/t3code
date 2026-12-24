@@ -371,7 +371,32 @@ jobs:
           sdk="$(sed -nE 's/^[[:space:]]*compileSdk = ([0-9]+).*/\1/p' "$gradle")"
           ndk="$(sed -nE 's/^[[:space:]]*ndkVersion = "([^"]+)".*/\1/p' "$gradle")"
           [[ "$sdk" =~ ^[0-9]+$ && "$ndk" =~ ^[0-9.]+$ ]]
-          sdkmanager "platforms;android-$sdk" "ndk;$ndk"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          [[ -n "$sdk_root" && -d "$sdk_root" ]] || { echo "::error::Android SDK root not found"; exit 1; }
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          packages=()
+          [[ -f "$sdk_root/platforms/android-$sdk/android.jar" ]] || packages+=("platforms;android-$sdk")
+          [[ -x "$sdk_root/ndk/$ndk/ndk-build" ]] || packages+=("ndk;$ndk")
+          if (( ${#packages[@]} )); then
+            manager="$(command -v sdkmanager || true)"
+            if [[ -z "$manager" && -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ]]; then
+              manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            fi
+            if [[ -z "$manager" ]]; then
+              for candidate in "$sdk_root"/cmdline-tools/*/bin/sdkmanager; do
+                if [[ -x "$candidate" ]]; then
+                  manager="$candidate"
+                  break
+                fi
+              done
+            fi
+            [[ -n "$manager" ]] || { echo "::error::Required Android packages missing and sdkmanager not found in SDK"; exit 1; }
+            "$manager" --sdk_root="$sdk_root" "${packages[@]}"
+          else
+            echo "Using preinstalled Android SDK $sdk and NDK $ndk"
+          fi
+          test -f "$sdk_root/platforms/android-$sdk/android.jar"
+          test -x "$sdk_root/ndk/$ndk/ndk-build"
       - name: Determine Android version code
         id: version
         env:

@@ -440,8 +440,11 @@ jobs:
             exit 1
           fi
           # Normalize hex case and optional colon separators (only fingerprints).
-          actual="$(sed -nE 's/^Signer #1 certificate SHA-256 digest:[[:space:]]*([[:xdigit:]:]+)[[:space:]]*$/\1/p' <<< "$certs" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Cannot parse APK signer SHA-256"; printf '%s\n' "$certs"; exit 1; }
+          # Android build-tools may label certificates by signer number or
+          # by signing scheme (for example, "V2 Signer"). All reported APK
+          # signer fingerprints must resolve to the same expected certificate.
+          actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9]+(\.[0-9]+)? Signer( #[0-9]+)?): certificate SHA-256 digest:[[:space:]]*([[:xdigit:]:]+)[[:space:]]*$/\4/p' <<< "$certs" | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)"
+          [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Cannot parse a unique APK signer SHA-256"; printf '%s\n' "$certs"; exit 1; }
           key="$(mktemp "$RUNNER_TEMP/t3-signing-XXXXXX.p12")"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s' "$KEYSTORE" | base64 --decode > "$key")

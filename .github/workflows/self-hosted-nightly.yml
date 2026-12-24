@@ -428,32 +428,63 @@ jobs:
           KEY_PASSWORD: ${{ secrets.SELF_HOSTED_ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          test -s "$APK"
-          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          certs="$("$build_tools/apksigner" verify --print-certs "$APK")"
-          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$certs")"
+          test -s "$APK" || { echo "::error::Built APK is missing or empty"; exit 1; }
+          echo "APK size: $(stat -c %s "$APK") bytes"
+          # Locate actual executables, not merely the latest SDK directory.
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          aapt="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)"
+          echo "Verifying APK signature"
+          if ! certs="$("$apksigner" verify --print-certs "$APK")"; then
+            printf '%s\n' "$certs"
+            echo "::error::apksigner verification failed"
+            exit 1
+          fi
+          # Normalize hex case and optional colon separators (only fingerprints).
+          actual="$(sed -nE 's/^Signer #1 certificate SHA-256 digest:[[:space:]]*([[:xdigit:]:]+)[[:space:]]*$/\1/p' <<< "$certs" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Cannot parse APK signer SHA-256"; printf '%s\n' "$certs"; exit 1; }
           key="$(mktemp "$RUNNER_TEMP/t3-signing-XXXXXX.p12")"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s' "$KEYSTORE" | base64 --decode > "$key")
           expected="$(keytool -exportcert -keystore "$key" -storepass:env KEY_PASSWORD -alias t3-self-hosted | sha256sum | cut -d' ' -f1)"
-          [[ -n "$actual" && "$actual" == "$expected" ]]
-          badging="$("$build_tools/aapt" dump badging "$APK")"
-          grep -F "package: name='$SELF_HOSTED_ANDROID_PACKAGE' versionCode='$VERSION_CODE' versionName='$VERSION'" <<< "$badging"
-          grep -F "native-code: 'arm64-v8a'" <<< "$badging"
+          echo "APK signer SHA-256:      $actual"
+          echo "Expected signer SHA-256: $expected"
+          [[ "$actual" == "$expected" ]] || { echo "::error::APK signer does not match self-hosted signing key"; exit 1; }
+          echo "APK signature verified"
+          echo "Checking package name, version and native ABI"
+          badging="$("$aapt" dump badging "$APK")" || { echo "::error::aapt dump badging failed"; exit 1; }
+          # Compare manifest fields independently instead of depending on their
+          # order or whitespace in aapt's human-readable output.
+          export APK_BADGING="$badging"
           python3 - "$APK" <<'PY'
-          import os, sys, zipfile
-          wanted = {os.environ[k].encode() for k in ("T3CODE_RELAY_URL", "T3CODE_CLERK_PUBLISHABLE_KEY", "T3CODE_CLERK_JWT_TEMPLATE")}
+          import os, re, sys, zipfile
+          package = next((line for line in os.environ["APK_BADGING"].splitlines() if line.startswith("package:")), "")
+          print(f"APK manifest: {package}", flush=True)
+          fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)='([^']*)'", package))
+          for field, env in (("name", "SELF_HOSTED_ANDROID_PACKAGE"), ("versionCode", "VERSION_CODE"), ("versionName", "VERSION")):
+              actual, expected = fields.get(field), os.environ[env]
+              print(f"{field}: actual={actual!r}, expected={expected!r}", flush=True)
+              if actual != expected:
+                  raise SystemExit(f"APK manifest {field} mismatch")
+          wanted = {k: os.environ[k].encode() for k in ("T3CODE_RELAY_URL", "T3CODE_CLERK_PUBLISHABLE_KEY", "T3CODE_CLERK_JWT_TEMPLATE")}
           found = set()
           with zipfile.ZipFile(sys.argv[1]) as apk:
+              abis = {m.filename.split("/")[1] for m in apk.infolist()
+                      if m.filename.startswith("lib/") and m.filename.count("/") >= 2 and m.filename.endswith(".so") and not m.is_dir()}
+              print(f"APK native ABIs: {', '.join(sorted(abis))}", flush=True)
+              if "arm64-v8a" not in abis:
+                  raise SystemExit("APK does not contain ARM64 native libraries")
               for m in apk.infolist():
                   if m.is_dir(): continue
                   if not (m.filename.startswith(("assets/", "lib/")) or m.filename.endswith(".dex")): continue
                   data = apk.read(m)
-                  found.update(s for s in wanted if s in data)
-                  if found == wanted: break
-          if found != wanted:
-              raise SystemExit("APK does not contain every required public configuration value")
+                  found.update(k for k, value in wanted.items() if value in data)
+                  if found == wanted.keys(): break
+          for k in wanted:
+              print(f"Embedded {k}: {'found' if k in found else 'MISSING'}", flush=True)
+          if found != wanted.keys():
+              raise SystemExit("APK missing required public configuration: " + ", ".join(sorted(wanted.keys() - found)))
           PY
+          unset APK_BADGING
           mkdir -p "$RUNNER_TEMP/android"
           cp "$APK" "$RUNNER_TEMP/android/t3code-nitro-android-$VERSION.apk"
           echo "- Android signer SHA-256: $actual" >> "$GITHUB_STEP_SUMMARY"

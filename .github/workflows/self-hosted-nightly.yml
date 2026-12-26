@@ -347,13 +347,31 @@ jobs:
                   "openUrl(storePageUrl(storePlatform));",
                   'openUrl(Platform.OS === "android" ? "https://github.com/Creling/t3code/releases" : storePageUrl(storePlatform));')
 
-          # Use the upstream composite action, but omit Blacksmith-only
-          # infrastructure operations on GitHub-hosted runners.
+          # Replace Blacksmith's persistent disk with a portable dependency
+          # cache on GitHub-hosted runners. Cache only downloaded Gradle
+          # modules and wrapper distributions, never the signing key,
+          # gradle.properties, configuration cache, generated APK or build outputs.
           p = Path(".github/actions/build-nitro-android/action.yml")
           text = p.read_text()
+          # Preserve GitHub expressions for the generated composite action.
+          expr = "$" + "{{"
+          cache_step = """    - name: Cache Android Gradle dependencies
+                uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+                with:
+                  path: |
+                    ~/.cache/t3-nitro-android-apk/gradle/caches/modules-2
+                    ~/.cache/t3-nitro-android-apk/gradle/wrapper/dists
+                    !~/.cache/t3-nitro-android-apk/gradle/caches/modules-2/*.lock
+                    !~/.cache/t3-nitro-android-apk/gradle/caches/modules-2/gc.properties
+                    !~/.cache/t3-nitro-android-apk/gradle/wrapper/dists/**/*.lck
+                  key: t3-android-gradle-deps-v1-@EXPR@ runner.os }}-@EXPR@ runner.arch }}-@EXPR@ hashFiles('apps/mobile-nitro/android/gradle/wrapper/gradle-wrapper.properties') }}-@EXPR@ hashFiles('apps/mobile-nitro/**/*.gradle*', 'apps/mobile-nitro/**/gradle.properties', 'apps/mobile-nitro/**/libs.versions.toml', 'apps/mobile-nitro/**/gradle.lockfile', 'apps/mobile-nitro/package.json', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb') }}
+                  restore-keys: |
+                    t3-android-gradle-deps-v1-@EXPR@ runner.os }}-@EXPR@ runner.arch }}-@EXPR@ hashFiles('apps/mobile-nitro/android/gradle/wrapper/gradle-wrapper.properties') }}-
+
+          """.replace("@EXPR@", expr)
           text, n = re.subn(
               r"(?m)^    - name: Mount Android build cache\n(?:(?!    - name:)[^\n]*\n)*",
-              "", text,
+              lambda _: cache_step, text,
           )
           if n != 1:
               raise SystemExit("Upstream Android cache step changed; review runner adapter")

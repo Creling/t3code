@@ -127,9 +127,85 @@ jobs:
           fi
           echo "android_needed=$android_needed" >> "$GITHUB_OUTPUT"
 
+  build_bundle:
+    name: Build shared upstream JS bundle
+    needs: resolve
+    if: >-
+      ${{ needs.resolve.outputs.needed == 'true'
+          || needs.resolve.outputs.appimage_needed == 'true'
+          || needs.resolve.outputs.macos_needed == 'true'
+          || needs.resolve.outputs.release_exists == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - name: Fetch upstream release source
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+      - name: Record exact upstream source
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+      # Match upstream release.yml: old tags need the full build on Linux.
+      - name: Check bundle-only build support
+        id: bundle_build
+        shell: bash
+        run: |
+          script="$(node -p "require('./package.json').scripts['build:desktop:bundle'] ? 'build:desktop:bundle' : 'build:desktop'")"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+      - name: Install browser secret helper build libraries
+        if: steps.bundle_build.outputs.script == 'build:desktop'
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+      - name: Build JS bundle using upstream script
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          BUILD_SCRIPT: ${{ steps.bundle_build.outputs.script }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run "$BUILD_SCRIPT"
+      # Match upstream artifact shape and preserve the hidden Vite manifest.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+          test -d apps/server/dist/client
+          test -d apps/desktop/dist-electron
+      - name: Upload shared JS bundle
+        id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: self-hosted-js-bundle-${{ github.run_attempt }}
+          path: |
+            apps/server/dist
+            apps/desktop/dist-electron
+            !apps/server/dist/client/**/*.map
+            !apps/desktop/dist-electron/**/*.map
+          if-no-files-found: error
+          retention-days: 1
+
   linux_cli:
     name: Linux CLI (${{ matrix.arch }})
-    needs: resolve
+    needs: [resolve, build_bundle]
     if: needs.resolve.outputs.needed == 'true'
     strategy:
       fail-fast: false
@@ -143,6 +219,9 @@ jobs:
             rust_target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Fetch upstream release source
         shell: bash
@@ -165,6 +244,36 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.rust_target }}
+      - name: Verify source matches the shared bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build_bundle.outputs.source_sha }}
+          BUNDLE_ID: ${{ needs.build_bundle.outputs.artifact_id }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          [[ "$BUNDLE_ID" =~ ^[0-9]+$ ]]
+          node scripts/update-release-package-versions.ts "$VERSION"
+      - name: Download shared JS bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build_bundle.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: apps
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d apps/server/dist/client
+          test -d apps/desktop/dist-electron
+          find apps/server/dist apps/desktop/dist-electron -type f -exec chmod a-x {} +
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
       - name: Build and verify native headless CLI
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -173,8 +282,6 @@ jobs:
         run: |
           set -euo pipefail
           test "$(node -p 'process.arch')" = "$CLI_ARCH"
-          node scripts/update-release-package-versions.ts "$VERSION"
-          vp run build:desktop:bundle
           node scripts/apply-web-brand-assets.ts nightly apps/server/dist/client
           cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
           mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-$CLI_ARCH"
@@ -191,7 +298,7 @@ jobs:
 
   linux_appimage:
     name: Linux AppImage (${{ matrix.arch }})
-    needs: resolve
+    needs: [resolve, build_bundle]
     if: needs.resolve.outputs.appimage_needed == 'true'
     strategy:
       fail-fast: false
@@ -209,6 +316,9 @@ jobs:
             rust_target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Fetch upstream release source
         shell: bash
@@ -233,6 +343,36 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.rust_target }}
+      - name: Verify source matches the shared bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build_bundle.outputs.source_sha }}
+          BUNDLE_ID: ${{ needs.build_bundle.outputs.artifact_id }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          [[ "$BUNDLE_ID" =~ ^[0-9]+$ ]]
+          node scripts/update-release-package-versions.ts "$VERSION"
+      - name: Download shared JS bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build_bundle.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: apps
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d apps/server/dist/client
+          test -d apps/desktop/dist-electron
+          find apps/server/dist apps/desktop/dist-electron -type f -exec chmod a-x {} +
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
       - name: Build using the upstream desktop packager
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -240,8 +380,6 @@ jobs:
         run: |
           set -euo pipefail
           test "$(node -p 'process.arch')" = "$DESKTOP_ARCH"
-          node scripts/update-release-package-versions.ts "$VERSION"
-          vp run build:desktop:bundle
           vp run dist:desktop:artifact --platform linux --target AppImage --arch "$DESKTOP_ARCH" --build-version "$VERSION" --skip-build --verbose
       - name: Verify update feed and smoke-test packaged desktop
         env:
@@ -274,10 +412,13 @@ jobs:
 
   macos_desktop:
     name: macOS desktop (arm64)
-    needs: resolve
+    needs: [resolve, build_bundle]
     if: needs.resolve.outputs.macos_needed == 'true'
     runs-on: macos-26
     timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Fetch upstream release source
         shell: bash
@@ -299,6 +440,36 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
+      - name: Verify source matches the shared bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build_bundle.outputs.source_sha }}
+          BUNDLE_ID: ${{ needs.build_bundle.outputs.artifact_id }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          [[ "$BUNDLE_ID" =~ ^[0-9]+$ ]]
+          node scripts/update-release-package-versions.ts "$VERSION"
+      - name: Download shared JS bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build_bundle.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: apps
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d apps/server/dist/client
+          test -d apps/desktop/dist-electron
+          find apps/server/dist apps/desktop/dist-electron -type f -exec chmod a-x {} +
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
       - name: Build using the upstream macOS desktop packager
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -307,8 +478,6 @@ jobs:
         run: |
           set -euo pipefail
           test "$(node -p 'process.arch')" = "$DESKTOP_ARCH"
-          node scripts/update-release-package-versions.ts "$VERSION"
-          vp run build:desktop:bundle
           # The fork has no Apple Developer ID credentials. Use the upstream
           # non-notarized packaging path, rather than upstream signing secrets.
           vp run dist:desktop:artifact --platform mac --target dmg --arch "$DESKTOP_ARCH" --build-version "$VERSION" --skip-build --verbose
@@ -634,10 +803,13 @@ jobs:
         run: echo "ready=true" >> "$GITHUB_OUTPUT"
 
   windows:
-    needs: [resolve, linux_cli]
+    needs: [resolve, build_bundle, linux_cli]
     if: needs.resolve.outputs.release_exists == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Fetch upstream release source
         shell: bash
@@ -672,6 +844,36 @@ jobs:
           path: wsl-runtime
       # Match upstream release-desktop.yml: cross-build on Linux, then run the
       # original native-load verification on Windows before publishing.
+      - name: Verify source matches the shared bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build_bundle.outputs.source_sha }}
+          BUNDLE_ID: ${{ needs.build_bundle.outputs.artifact_id }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          [[ "$BUNDLE_ID" =~ ^[0-9]+$ ]]
+          node scripts/update-release-package-versions.ts "$VERSION"
+      - name: Download shared JS bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build_bundle.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: apps
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d apps/server/dist/client
+          test -d apps/desktop/dist-electron
+          find apps/server/dist apps/desktop/dist-electron -type f -exec chmod a-x {} +
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
       - name: Cross-build unsigned Windows x64 installer
         shell: bash
         env:
@@ -679,8 +881,6 @@ jobs:
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: 'true'
         run: |
           set -euo pipefail
-          node scripts/update-release-package-versions.ts "$VERSION"
-          vp run build:desktop:bundle
           cargo xwin build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
           vp run dist:desktop:artifact --platform win --target nsis --arch x64 --build-version "$VERSION" --skip-build --keep-stage --wsl-runtime "$PWD/wsl-runtime/t3-$VERSION-linux-x64.tar.gz" --verbose
       - name: Verify installer and update metadata

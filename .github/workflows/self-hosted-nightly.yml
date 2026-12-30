@@ -38,6 +38,7 @@ jobs:
       needed: ${{ steps.release.outputs.needed }}
       appimage_needed: ${{ steps.release.outputs.appimage_needed }}
       android_needed: ${{ steps.release.outputs.android_needed }}
+      macos_needed: ${{ steps.release.outputs.macos_needed }}
     steps:
       - id: release
         name: Resolve latest published upstream nightly
@@ -69,6 +70,18 @@ jobs:
             appimage_needed=true
           fi
           version="${tag#v}"
+          # Only backfill macOS on tags for which upstream published desktop builds.
+          macos_assets="$(jq -cn --arg v "$version" '["T3-Code-"+$v+"-arm64.dmg","T3-Code-"+$v+"-arm64.zip","T3-Code-"+$v+"-arm64.dmg.blockmap","T3-Code-"+$v+"-arm64.zip.blockmap","T3-Code-"+$v+"-x64.dmg","T3-Code-"+$v+"-x64.zip","T3-Code-"+$v+"-x64.dmg.blockmap","T3-Code-"+$v+"-x64.zip.blockmap","nightly-mac.yml"]')"
+          has_macos() {
+            jq -e --argjson required "$macos_assets" '
+              [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names
+              | $required | all(. as $name | $names | index($name) != null)
+            ' >/dev/null
+          }
+          macos_needed=false
+          if has_macos <<< "$upstream"; then
+            macos_needed=true
+          fi
           android_asset="t3code-nitro-android-$version.apk"
           has_android() {
             jq -e --arg name "$android_asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' >/dev/null
@@ -81,6 +94,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$RUNNER_TEMP/release.err")"; then
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if [[ "$macos_needed" == "true" ]] && has_macos <<< "$release"; then
+              macos_needed=false
+            fi
             if [[ "$android_needed" == "true" ]] && has_android <<< "$release"; then
               android_needed=false
             fi
@@ -104,6 +120,7 @@ jobs:
             exit 1
           fi
           echo "appimage_needed=$appimage_needed" >> "$GITHUB_OUTPUT"
+          echo "macos_needed=$macos_needed" >> "$GITHUB_OUTPUT"
           if [[ "$android_needed" == "true" && "$ANDROID_SIGNING_READY" != "true" ]]; then
             echo "::warning::Android APK pending stable release signing credentials; existing desktop and CLI release jobs are unaffected."
             android_needed=false
@@ -252,6 +269,167 @@ jobs:
           path: |
             release/T3-Code-Nightly-${{ matrix.artifact_arch }}.AppImage
             release/${{ matrix.feed }}
+          if-no-files-found: error
+          compression-level: 0
+
+  macos_desktop:
+    name: macOS desktop (${{ matrix.arch }})
+    needs: resolve
+    if: needs.resolve.outputs.macos_needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-26-intel
+            rust_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - name: Fetch upstream release source
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/scripts... --filter=@t3tools/web... --filter=@t3tools/desktop...
+          save-pnpm-store: 'false'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+      - name: Build using the upstream macOS desktop packager
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          DESKTOP_ARCH: ${{ matrix.arch }}
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.arch')" = "$DESKTOP_ARCH"
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run build:desktop:bundle
+          # The fork has no Apple Developer ID credentials. Use the upstream
+          # non-notarized packaging path, rather than upstream signing secrets.
+          vp run dist:desktop:artifact --platform mac --target dmg --arch "$DESKTOP_ARCH" --build-version "$VERSION" --skip-build --verbose
+      - name: Verify and launch the packaged macOS app
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          DESKTOP_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          base="T3-Code-$VERSION-$DESKTOP_ARCH"
+          for file in "$base.dmg" "$base.zip" "$base.dmg.blockmap" "$base.zip.blockmap" nightly-mac.yml; do
+            test -s "release/$file"
+          done
+          grep -Fx "version: $VERSION" release/nightly-mac.yml
+          grep -F "$base.zip" release/nightly-mac.yml
+          mount="$RUNNER_TEMP/desktop-launch-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$PWD/release/$base.dmg"
+          trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
+          apps=("$mount"/*.app)
+          [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]]
+          app="${apps[0]}"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          binary="$app/Contents/MacOS/$executable"
+          expected_arch="$DESKTOP_ARCH"
+          [[ "$DESKTOP_ARCH" != x64 ]] || expected_arch=x86_64
+          [[ "$(lipo -archs "$binary")" == "$expected_arch" ]]
+          update="$app/Contents/Resources/app-update.yml"
+          grep -Fx "owner: ${T3CODE_DESKTOP_UPDATE_REPOSITORY%/*}" "$update"
+          grep -Fx "repo: ${T3CODE_DESKTOP_UPDATE_REPOSITORY#*/}" "$update"
+          grep -Fx "channel: nightly" "$update"
+          node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" --executable "$binary"
+          mkdir -p release-macos
+          cp "release/$base.dmg" "release/$base.zip" "release/$base.dmg.blockmap" "release/$base.zip.blockmap" release-macos/
+          feed=nightly-mac.yml
+          [[ "$DESKTOP_ARCH" == arm64 ]] || feed=nightly-mac-x64.yml
+          cp release/nightly-mac.yml "release-macos/$feed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: release-macos/*
+          if-no-files-found: error
+          compression-level: 0
+
+  macos_assets:
+    name: Merge macOS updater metadata
+    needs: [resolve, macos_desktop]
+    if: needs.resolve.outputs.macos_needed == 'true' && needs.macos_desktop.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch upstream release source
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/scripts...
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: desktop-macos-*
+          merge-multiple: true
+          path: macos-assets
+      - name: Merge with the upstream manifest tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/merge-update-manifests.ts --platform mac macos-assets/nightly-mac.yml macos-assets/nightly-mac-x64.yml macos-assets/nightly-mac.merged.yml
+          mv macos-assets/nightly-mac.merged.yml macos-assets/nightly-mac.yml
+          rm macos-assets/nightly-mac-x64.yml
+          for arch in arm64 x64; do
+            base="T3-Code-$VERSION-$arch"
+            for file in "$base.dmg" "$base.zip" "$base.dmg.blockmap" "$base.zip.blockmap"; do
+              test -s "macos-assets/$file"
+            done
+          done
+          node --input-type=module <<'JS'
+          import { createHash } from 'node:crypto';
+          import { createReadStream, readFileSync, statSync } from 'node:fs';
+          import { basename, join } from 'node:path';
+          import { parseUpdateManifest } from './scripts/lib/update-manifest.ts';
+          const dir = 'macos-assets';
+          const path = join(dir, 'nightly-mac.yml');
+          const manifest = parseUpdateManifest(readFileSync(path, 'utf8'), path, 'macOS');
+          if (manifest.version !== process.env.VERSION) throw new Error('Unexpected manifest version');
+          for (const arch of ['arm64', 'x64']) {
+            const name = 'T3-Code-' + process.env.VERSION + '-' + arch + '.zip';
+            if (!manifest.files.some(file => file.url === name)) throw new Error('Missing ' + name);
+          }
+          for (const file of manifest.files) {
+            if (basename(file.url) !== file.url) throw new Error('Unexpected path: ' + file.url);
+            const local = join(dir, file.url);
+            const hash = createHash('sha512');
+            for await (const chunk of createReadStream(local)) hash.update(chunk);
+            if (statSync(local).size !== file.size || hash.digest('base64') !== file.sha512) {
+              throw new Error('Updater manifest mismatch: ' + file.url);
+            }
+          }
+          JS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: self-hosted-macos-feed
+          path: macos-assets/nightly-mac.yml
           if-no-files-found: error
           compression-level: 0
 
@@ -755,3 +933,74 @@ jobs:
           fi
           published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
           jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$published" >/dev/null
+
+  publish_macos:
+    name: Publish macOS desktop
+    needs: [resolve, macos_assets, publish]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success'
+          && needs.resolve.outputs.macos_needed == 'true'
+          && needs.macos_assets.result == 'success'
+          && (needs.resolve.outputs.release_exists == 'true' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: desktop-macos-*
+          merge-multiple: true
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: self-hosted-macos-feed
+          path: merged-feed
+      - name: Add verified Mac installers and updater metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
+          [[ "$VERSION" == "${TAG#v}" ]]
+          files=()
+          for arch in arm64 x64; do
+            base="T3-Code-$VERSION-$arch"
+            files+=("$base.dmg" "$base.zip" "$base.dmg.blockmap" "$base.zip.blockmap")
+          done
+          files+=(nightly-mac.yml)
+          cp merged-feed/nightly-mac.yml assets/nightly-mac.yml
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          # A partial upload from another build must never be mixed with new
+          # release bytes: the updater manifest would no longer match.
+          missing=()
+          for file in "${files[@]}"; do
+            test -s "assets/$file"
+            digest="$(jq -r --arg name "$file" '.assets[] | select(.name == $name and .state == "uploaded" and .size > 0) | .digest // ""' <<< "$existing")"
+            if jq -e --arg name "$file" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$existing" >/dev/null; then
+              local_digest="sha256:$(sha256sum "assets/$file" | cut -d' ' -f1)"
+              if [[ "$digest" != "$local_digest" ]]; then
+                echo "::error::Existing macOS asset $file differs from this build; refusing to mix releases."
+                exit 1
+              fi
+            else
+              missing+=("assets/$file")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+          published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")"
+          for file in "${files[@]}"; do
+            jq -e --arg name "$file" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<< "$published" >/dev/null
+          done
+          # Preserve the upstream changelog and place the Mac signing caveat
+          # at the bottom of the fork's notes.
+          notes="$RUNNER_TEMP/macos-release-notes.md"
+          jq -r '.body // ""' <<< "$published" > "$notes"
+          if ! grep -Fq 'macOS installers are not Developer ID signed or notarized.' "$notes"; then
+            printf '\nmacOS installers are not Developer ID signed or notarized. Automatic updates and first launch on macOS are subject to Apple code-signing requirements.\n' >> "$notes"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          fi
